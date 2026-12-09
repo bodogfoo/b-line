@@ -210,6 +210,15 @@ without them.
 CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 scripts/b70/serve-1card.sh
 ```
 
+**One card (HyperCache 3-tier KV preset, 16 slots + disk spill):**
+
+```bash
+CARD=0 MODEL=~/models/qwen4-35b-a3b-w4 DRAFTER=~/models-src/Qwen4-35B-A3B-Dflash2 \
+  XEN_KV_SPILL_DIR=/path/to/ssd/kv-spill scripts/b70/serve-hypercache.sh
+```
+
+`serve-hypercache.sh` wraps `serve-1card.sh` with `XEN_SLOTS=16`, `XEN_CONTEXT=262144`, `XEN_KV_POOL_TOKENS=262144`, `XEN_PREFIX_CACHE_GIB=2`, `XEN_KV_SPILL_GIB=200`, `XEN_RESERVE=2.6`, `XEN_UNCOMPRESSED=peer`, and auto-selects `XEN_PLE_RESIDENT=1` when `MemAvailable >= 33000 MiB` (otherwise `0`).
+
 The server runs in the foreground and is ready when it logs `serving on` and `/health` answers `200` (about 20-30 s on 2 cards; `/health` and `/ping` return `503` until all prefix-cache snapshot host buffers are pinned, and any early request waits for pinning to finish). Use a second
 terminal for everything after this. The scripts write `models/qwen4-35b-a3b.env`, a copy of the shipped preset that
 names your `MODEL` folder. Any `XEN_*` setting in the table below can be overridden from the environment
