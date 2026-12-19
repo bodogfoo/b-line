@@ -14,12 +14,15 @@ namespace xenithium::arch::muse {
 template<class Matrix>
 struct Draft {
   static constexpr int Layers = 5;
-  static constexpr std::array<int, Layers> TargetLayers = {1, 13, 25, 37, 49};
+  // target_layer_ids = [1, 13, 25, 37, 49] are layer INPUTS = outputs of layers [0, 12, 24, 36, 48]
+  static constexpr std::array<int, Layers> TargetLayers = {0, 12, 24, 36, 48};
 
   bool active = false;
+  int max_ctx_rows = 512;
   Matrix fc;
   float *hidden_norm = nullptr;
   float *norm = nullptr;
+  float *inv_freq = nullptr;
   sycl::half *prev_emb = nullptr;
   sycl::half *next_emb = nullptr;
   sycl::half *gate_proj_w = nullptr; // [R, W]
@@ -41,8 +44,9 @@ struct Draft {
   std::array<DraftLayer, Layers> layers;
 
   // Scratch buffers on device
-  float *ctx_feat = nullptr;   // [Block, Features]
-  float *ctx_hid = nullptr;    // [Block, W]
+  float *ctx_feat = nullptr;   // [max_ctx_rows, Features]
+  float *ctx_hid = nullptr;    // [max_ctx_rows, W]
+  float *ctx_kv = nullptr;     // [max_ctx_rows, 2*K]
   float *x = nullptr;          // [Block, W]
   float *x_norm = nullptr;     // [Block, W]
   float *q_buf = nullptr;      // [Block, Q]
@@ -52,27 +56,22 @@ struct Draft {
   float *mlp_mid = nullptr;    // [Block, 2*N]
   float *mlp_act = nullptr;    // [Block, N]
   float *conv_dyn = nullptr;   // [Block, 4*G]
-  float *conv_out = nullptr;   // [Block, W]
+  float *conv_in = nullptr;    // [Block, W]
   float *logits = nullptr;     // [Block, V]
   float *gate_out = nullptr;   // [Block, R]
   int32_t *top_local = nullptr;// [Block * Chunks * Top]
   int32_t *top_ids = nullptr;  // [Block * Top]
   int32_t *out_tokens = nullptr;// [Block]
 
-  int ctx_pos = 0;
-  int ctx_rows = 0;
-
   bool enabled() const { return active; }
 
-  void reset() {
-    ctx_pos = 0;
-    ctx_rows = 0;
-  }
+  void reset() {}
 
   template<class Target>
   void load(Target &t) {
     const char *path = std::getenv("XEN_MUSE_DRAFT");
     if (!path || !*path) return;
+    max_ctx_rows = std::max(16, t.prefill_size());
     DraftReader r(path);
     fc = r.pack(t, "fc", draft_impl::W, draft_impl::Features);
     hidden_norm = r.gain(t, "hidden_norm.weight", draft_impl::W);
@@ -80,6 +79,10 @@ struct Draft {
     prev_emb = r.half_matrix(t, "candidate_selector.predecessor_codebook", draft_impl::V, draft_impl::R);
     next_emb = r.half_matrix(t, "candidate_selector.successor_codebook", draft_impl::V, draft_impl::R);
     gate_proj_w = r.half_matrix(t, "candidate_selector.hidden_projection.weight", draft_impl::R, draft_impl::W);
+
+    std::vector<float> inv(64);
+    for (int j = 0; j < 64; ++j) inv[j] = 1.f / std::pow(500000.f, float(2 * j) / 128.f);
+    inv_freq = t.upload(inv);
 
     for (int i = 0; i < Layers; ++i) {
       std::string p = "layers." + std::to_string(i) + ".";
@@ -101,8 +104,9 @@ struct Draft {
       l.values = t.alloc(size_t(draft_impl::Ring) * draft_impl::K);
     }
 
-    ctx_feat = t.alloc(size_t(draft_impl::Block) * draft_impl::Features);
-    ctx_hid = t.alloc(size_t(draft_impl::Block) * draft_impl::W);
+    ctx_feat = t.alloc(size_t(max_ctx_rows) * draft_impl::Features);
+    ctx_hid = t.alloc(size_t(max_ctx_rows) * draft_impl::W);
+    ctx_kv = t.alloc(size_t(max_ctx_rows) * 2 * draft_impl::K);
     x = t.alloc(size_t(draft_impl::Block) * draft_impl::W);
     x_norm = t.alloc(size_t(draft_impl::Block) * draft_impl::W);
     q_buf = t.alloc(size_t(draft_impl::Block) * draft_impl::Q);
@@ -112,7 +116,7 @@ struct Draft {
     mlp_mid = t.alloc(size_t(draft_impl::Block) * 2 * draft_impl::N);
     mlp_act = t.alloc(size_t(draft_impl::Block) * draft_impl::N);
     conv_dyn = t.alloc(size_t(draft_impl::Block) * 4 * draft_impl::G);
-    conv_out = t.alloc(size_t(draft_impl::Block) * draft_impl::W);
+    conv_in = t.alloc(size_t(draft_impl::Block) * draft_impl::W);
     logits = t.alloc(size_t(draft_impl::Block) * draft_impl::V);
     gate_out = t.alloc(size_t(draft_impl::Block) * draft_impl::R);
     top_local = t.template alloc<int32_t>(size_t(draft_impl::Block) * draft_impl::Chunks * draft_impl::Top);
@@ -122,22 +126,37 @@ struct Draft {
     active = true;
   }
 
-  void capture(sycl::queue &q, int layer, const float *h, int pos, int rows) {
+  template<class Target>
+  void capture(Target &t, int layer, const float *h, int pos, int rows) {
     int slot = -1;
     for (int i = 0; i < Layers; ++i) {
       if (TargetLayers[i] == layer) { slot = i; break; }
     }
     if (slot < 0) return;
-    int take = std::min(rows, draft_impl::Block);
+    int take = std::min(rows, max_ctx_rows);
     int off = rows - take;
-    if (slot == 0) {
-      ctx_pos = pos + off;
-      ctx_rows = take;
-    }
-    for (int r = 0; r < take; ++r) {
-      q.memcpy(ctx_feat + size_t(r) * draft_impl::Features + size_t(slot) * draft_impl::W,
-               h + size_t(off + r) * draft_impl::W,
-               size_t(draft_impl::W) * sizeof(float));
+    float *cf = ctx_feat;
+    t.q.parallel_for(sycl::range<1>(size_t(take) * draft_impl::W), [=](sycl::id<1> id) {
+      size_t idx = id[0];
+      size_t r = idx / draft_impl::W, c = idx % draft_impl::W;
+      cf[r * draft_impl::Features + size_t(slot) * draft_impl::W + c] =
+          h[(off + r) * draft_impl::W + c];
+    });
+    if (slot == Layers - 1) {
+      // Immediately inject all captured rows into each draft layer's sliding-window KV ring.
+      // Chunk fc into <=16-row tiles so we never exceed target's oneDNN prefill scratch width.
+      int start_pos = pos + off;
+      for (int r = 0; r < take; r += 16) {
+        int chunk = std::min(16, take - r);
+        t.template fused<16>(fc, ctx_feat + size_t(r) * draft_impl::Features,
+                             ctx_hid + size_t(r) * draft_impl::W, chunk, draft_impl::Features);
+      }
+      rmsnorm_rows(t.q, take, draft_impl::W, ctx_hid, hidden_norm, ctx_hid);
+      for (int li = 0; li < Layers; ++li) {
+        auto &l = layers[li];
+        t.linear(l.kv_proj, ctx_hid, ctx_kv, take, 0, take <= 16);
+        draft_impl::prepare(t.q, start_pos, take, nullptr, ctx_kv, l.keys, l.values, l.q_norm, l.k_norm, inv_freq);
+      }
     }
   }
 
@@ -177,13 +196,7 @@ struct Draft {
     int rows = count + 1;
     auto &q = t.q;
 
-    // 1. Project captured target features to context hidden states
-    if (ctx_rows > 0) {
-      t.template fused<16>(fc, ctx_feat, ctx_hid, ctx_rows, draft_impl::Features);
-      rmsnorm_rows(q, ctx_rows, draft_impl::W, ctx_hid, hidden_norm, ctx_hid);
-    }
-
-    // 2. Embed [anchor, mask, mask, ...]
+    // 1. Embed [anchor, mask, mask, ...]
     std::vector<int32_t> toks(rows, 201818);
     toks[0] = anchor;
     float *xp = x;
@@ -197,34 +210,35 @@ struct Draft {
         float s = float(emb.scale[gi]), o = float(emb.offset[gi]);
         uint32_t u = emb.words[gi * 32 + lane];
         float *dst = xp + r * draft_impl::W + g * 256 + lane * 8;
-        for (int j = 0; j < 8; ++j) dst[j] = (float((u >> (4 * j)) & 15) + o) * s;
+        for (int j = 0; j < 8; ++j) {
+          float v = (float((u >> (4 * j)) & 15) + o) * s;
+          uint32_t bits = sycl::bit_cast<uint32_t>(v);
+          bits += 0x7fffu + ((bits >> 16) & 1u);
+          dst[j] = sycl::bit_cast<float>(bits & 0xffff0000u);
+        }
       });
     }
 
-    // 3. Run 5 draft layers
+    // 2. Run 5 draft layers with pre-sublayer (side 0) and post-sublayer (side 1) DFlash-2 convolutions
     for (int li = 0; li < Layers; ++li) {
       auto &l = layers[li];
       rmsnorm_rows(q, rows, draft_impl::W, x, l.in_norm, x_norm);
-      if (ctx_rows > 0) {
-        t.template fused<16>(l.kv_proj, ctx_hid, kv_buf, ctx_rows, draft_impl::W);
-        draft_impl::prepare(q, ctx_pos, ctx_rows, nullptr, kv_buf, l.keys, l.values, l.q_norm, l.k_norm, t.inv_freq);
-      }
-      t.template fused<16>(l.q_proj, x_norm, q_buf, rows, draft_impl::W);
-      t.template fused<16>(l.kv_proj, x_norm, kv_buf, rows, draft_impl::W);
-      draft_impl::prepare(q, pos, rows, q_buf, kv_buf, l.keys, l.values, l.q_norm, l.k_norm, t.inv_freq);
-      draft_impl::attention(q, pos, rows, q_buf, l.keys, l.values, attn_out);
-      t.template fused<16>(l.o_proj, attn_out, mlp_in, rows, draft_impl::Q);
-
       half_gemm_rows(q, rows, 4 * draft_impl::G, draft_impl::W, x_norm, l.attn_conv_proj, conv_dyn);
-      draft_impl::convolution(q, rows, x_norm, l.attn_conv_base, conv_dyn, 0, conv_out);
-      draft_impl::convolution(q, rows, mlp_in, l.attn_conv_base, conv_dyn, 1, conv_out);
-      float *cp = conv_out;
-      q.parallel_for(sycl::range<1>(rows * draft_impl::W), [=](sycl::id<1> i) {
-        xp[i] += cp[i];
-      });
+      draft_impl::convolution(q, rows, x_norm, l.attn_conv_base, conv_dyn, 0, conv_in);
+
+      t.linear(l.q_proj, conv_in, q_buf, rows, 0, true);
+      t.linear(l.kv_proj, conv_in, kv_buf, rows, 0, true);
+      draft_impl::prepare(q, pos, rows, q_buf, kv_buf, l.keys, l.values, l.q_norm, l.k_norm, inv_freq);
+      draft_impl::attention(q, pos, rows, q_buf, l.keys, l.values, attn_out);
+      t.linear(l.o_proj, attn_out, mlp_in, rows, 0, true);
+      // side=1 accumulates conv(mlp_in) directly into residual stream x
+      draft_impl::convolution(q, rows, mlp_in, l.attn_conv_base, conv_dyn, 1, x);
 
       rmsnorm_rows(q, rows, draft_impl::W, x, l.post_norm, x_norm);
-      t.template fused<16>(l.gate_up, x_norm, mlp_mid, rows, draft_impl::W);
+      half_gemm_rows(q, rows, 4 * draft_impl::G, draft_impl::W, x_norm, l.mlp_conv_proj, conv_dyn);
+      draft_impl::convolution(q, rows, x_norm, l.mlp_conv_base, conv_dyn, 0, conv_in);
+
+      t.linear(l.gate_up, conv_in, mlp_mid, rows, 0, true);
       float *mm = mlp_mid, *ma = mlp_act;
       q.parallel_for(sycl::range<1>(rows * draft_impl::N), [=](sycl::id<1> id) {
         int r = id[0] / draft_impl::N, c = id[0] % draft_impl::N;
@@ -232,20 +246,14 @@ struct Draft {
         float u = mm[r * 2 * draft_impl::N + draft_impl::N + c];
         ma[id[0]] = (g / (1.f + sycl::exp(-g))) * u;
       });
-      t.template fused<16>(l.down, mlp_act, mlp_in, rows, draft_impl::N);
-
-      half_gemm_rows(q, rows, 4 * draft_impl::G, draft_impl::W, x_norm, l.mlp_conv_proj, conv_dyn);
-      draft_impl::convolution(q, rows, x_norm, l.mlp_conv_base, conv_dyn, 0, conv_out);
-      draft_impl::convolution(q, rows, mlp_in, l.mlp_conv_base, conv_dyn, 1, conv_out);
-      q.parallel_for(sycl::range<1>(rows * draft_impl::W), [=](sycl::id<1> i) {
-        xp[i] += cp[i];
-      });
+      t.linear(l.down, mlp_act, mlp_in, rows, 0, true);
+      draft_impl::convolution(q, rows, mlp_in, l.mlp_conv_base, conv_dyn, 1, x);
     }
 
-    // 4. Final norm + lm_head + selector on rows 1..count
+    // 3. Final norm + lm_head + selector on rows 1..count
     const float *pred_x = x + draft_impl::W;
     rmsnorm_rows(q, count, draft_impl::W, pred_x, norm, x_norm);
-    t.template fused<16>(t.head, x_norm, logits, count, draft_impl::W);
+    t.linear(t.head, x_norm, logits, count, 0, true);
     draft_impl::top<false>(q, count, logits, nullptr, top_local);
     draft_impl::top<true>(q, count, logits, top_local, top_ids);
     half_gemm_rows(q, count, draft_impl::R, draft_impl::W, x_norm, gate_proj_w, gate_out);

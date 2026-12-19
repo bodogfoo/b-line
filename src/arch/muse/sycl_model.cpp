@@ -9,6 +9,10 @@
 #include <stdexcept>
 #include <cstdlib>
 #include "sycl_prefill.hpp"
+#if __has_include("draft.hpp")
+#include "draft.hpp"
+#define MUSE_DRAFT_AVAILABLE
+#endif
 #if __has_include("adapter.hpp")
 #include "adapter.hpp"
 #define MUSE_ADAPTER_AVAILABLE
@@ -23,7 +27,8 @@ struct Matrix {
 };
 struct Layer {
   Matrix qkvg, out, gate_up, down;
-  float *pre_a, *post_a, *pre_f, *post_f, *k, *v;
+  float *pre_a, *post_a, *pre_f, *post_f;
+  sycl::half *k, *v;
   int window, capacity;
 };
 
@@ -37,6 +42,20 @@ struct Device final : SyclModel {
   std::unique_ptr<Prefill> pf;
 #ifdef MUSE_ADAPTER_AVAILABLE
   Adapter adapter;
+#endif
+#ifdef MUSE_DRAFT_AVAILABLE
+  Draft<Matrix> draft;
+  bool draft_enabled() const override { return draft.enabled(); }
+  void reset() override { draft.reset(); }
+  std::vector<int32_t> propose(int32_t anchor, int pos, int depth) override {
+    return draft.propose(*this,anchor,pos,depth);
+  }
+#else
+  bool draft_enabled() const override { return false; }
+  void reset() override {}
+  std::vector<int32_t> propose(int32_t, int, int) override {
+    throw std::runtime_error("No drafter in this build");
+  }
 #endif
   int prefill_size() const override { return pf ? pf->batch : 1; }
   std::vector<Layer> layers;
@@ -116,11 +135,11 @@ struct Device final : SyclModel {
       // Retain each query's whole window while K,V for the entire block are appended.
       const int capacity=window ? std::min(cap,window+batch-1) : cap;
       const size_t n = size_t(capacity) * K * d;
-      kv_bytes += 2 * n * sizeof(float);
+      kv_bytes += 2 * n * sizeof(sycl::half);
       layers.push_back({pack({&a.q,&a.k,&a.v,&a.gate}), pack({&a.o}),
                         pack({&a.mlp_gate,&a.mlp_up}), pack({&a.mlp_down}),
                         upload(a.input_norm),upload(a.post_attn_norm),upload(a.pre_ffn_norm),
-                        upload(a.post_ffn_norm),alloc(n),alloc(n),window,capacity});
+                        upload(a.post_ffn_norm),alloc<sycl::half>(n),alloc<sycl::half>(n),window,capacity});
       q.wait_and_throw();
     }
     h = alloc(batch*c.hidden);
@@ -129,18 +148,87 @@ struct Device final : SyclModel {
     attn = alloc(batch*H*d);
     tmp = alloc(batch*c.hidden);
     ff = alloc(batch*2*c.intermediate);
-    output = alloc(c.vocab);
+    output = alloc(size_t(std::min(batch,16))*c.vocab);
     partials = alloc(size_t((cap+127)/128)*H*(d+2));
     std::vector<float> inv(d/2);
     for (int j=0; j<d/2; ++j) inv[j] = 1.f/std::pow(c.rope_theta,float(2*j)/float(d));
     inv_freq = upload(inv);
     q.wait_and_throw();
+    const char *path=std::getenv("XEN_MUSE_DRAFT");
+    if (path && *path && batch<16) throw std::runtime_error("DFlash-2 needs XEN_MUSE_PREFILL >= 16");
+#ifdef MUSE_DRAFT_AVAILABLE
+    draft.load(*this);
+#else
+    if (path && *path) throw std::runtime_error("Rebuild with draft.hpp for DFlash-2");
+#endif
     std::fprintf(stderr, "Muse SYCL device allocations: %zu bytes, including %lld KV bytes\n", bytes, (long long)kv_bytes);
+  }
+
+  // Verification reuses each dequantized word across several queries.
+  // Pre-cast input rows to FP16 in pf->a and run pure SIMD16 half2 FMA
+  // with 32 threads/row (2 subgroups) and half4 vectorized loads.
+  template<int Tile>
+  void fused(Matrix m, const float *input, float *out, int rows, int stride) {
+    const int k = m.cols;
+    sycl::half *ah = pf->a;
+    q.parallel_for(sycl::range<1>(size_t(rows) * k), [=](sycl::id<1> id) {
+      size_t i = id[0];
+      ah[i] = sycl::half(input[(i / k) * stride + (i % k)]);
+    });
+    q.submit([&](sycl::handler &cgh) {
+      sycl::local_accessor<float, 1> smem(2 * Tile, cgh);
+      cgh.parallel_for(sycl::nd_range<1>(size_t(m.rows) * 32, 32),
+          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int row = it.get_group(0), lane = it.get_local_id(0);
+        const int groups = k / 256;
+        auto sg = it.get_sub_group();
+        const int sg_id = sg.get_group_linear_id();
+        const int sg_lane = sg.get_local_linear_id();
+        sycl::half2 hacc[Tile];
+#pragma unroll
+        for (int r = 0; r < Tile; ++r) hacc[r] = sycl::half2(sycl::half(0.f));
+        for (int g = 0; g < groups; ++g) {
+          const size_t gi = size_t(row) * groups + g;
+          const sycl::half2 s2(m.scale[gi]), os2(m.offset[gi] * m.scale[gi]);
+          const uint32_t u = m.words[gi * 32 + lane];
+          const int col_off = g * 256 + lane * 8;
+          const sycl::half2 w01 = sycl::fma(sycl::half2(sycl::half((u) & 15), sycl::half((u >> 4) & 15)), s2, os2);
+          const sycl::half2 w23 = sycl::fma(sycl::half2(sycl::half((u >> 8) & 15), sycl::half((u >> 12) & 15)), s2, os2);
+          const sycl::half2 w45 = sycl::fma(sycl::half2(sycl::half((u >> 16) & 15), sycl::half((u >> 20) & 15)), s2, os2);
+          const sycl::half2 w67 = sycl::fma(sycl::half2(sycl::half((u >> 24) & 15), sycl::half((u >> 28) & 15)), s2, os2);
+#pragma unroll
+          for (int r = 0; r < Tile; ++r) if (r < rows) {
+            const sycl::half4 *a4 = reinterpret_cast<const sycl::half4 *>(ah + size_t(r) * k + col_off);
+            const sycl::half4 v0 = a4[0], v1 = a4[1];
+            sycl::half2 p = sycl::fma(w01, v0.lo(), hacc[r]);
+            p = sycl::fma(w23, v0.hi(), p);
+            p = sycl::fma(w45, v1.lo(), p);
+            hacc[r] = sycl::fma(w67, v1.hi(), p);
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < Tile; ++r) if (r < rows) {
+          float v = float(hacc[r].x()) + float(hacc[r].y());
+          float s = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+          if (!sg_lane) smem[r * 2 + sg_id] = s;
+        }
+        sycl::group_barrier(it.get_group());
+        if (lane < rows) {
+          out[lane * m.rows + row] = smem[lane * 2 + 0] + smem[lane * 2 + 1];
+        }
+      });
+    });
   }
 
   // Each work-group owns an output row. 32 lanes read a contiguous 256-column group.
   // Nibble unpacking, fractional offset, scale, BF16 RNE, and FP32 FMA are fused.
-  void linear(Matrix m, const float *input, float *out, int rows=1, int stride=0) {
+  void linear(Matrix m, const float *input, float *out, int rows=1, int stride=0, bool exact=true) {
+    if (rows>1 && rows<=16 && exact) {
+      const int ld=stride ? stride : m.cols;
+      if (rows<=4) return fused<4>(m,input,out,rows,ld);
+      if (rows<=8) return fused<8>(m,input,out,rows,ld);
+      return fused<16>(m,input,out,rows,ld);
+    }
     if (rows>1) {
       auto a=pf->a, b=pf->b;
       const int k=m.cols;
@@ -161,20 +249,25 @@ struct Device final : SyclModel {
       pf->mm(1,rows,m.rows,k,true,a,b,out);
       return;
     }
-    q.parallel_for(sycl::nd_range<1>(size_t(m.rows)*128,128), [=](sycl::nd_item<1> it) {
+    q.parallel_for(sycl::nd_range<1>(size_t(m.rows)*128,128),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
       const int row = it.get_group(0), lane = it.get_local_id(0);
       const int groups = m.cols/256;
       float acc = 0;
-      for (int g=lane/32; g<groups; g+=4) {
+      for (int g=lane>>5; g<groups; g+=4) {
         const size_t gi = size_t(row)*groups+g;
         const float s = float(m.scale[gi]), o = float(m.offset[gi]);
-        const uint32_t u = m.words[gi*32+lane%32];
-        const float *a = input + g*256+(lane%32)*8;
-#pragma unroll
-        for (int j=0; j<8; ++j) {
-          float w = bf16_round_fast((float((u>>(4*j))&15)+o)*s);
-          acc = sycl::fma(w,a[j],acc);
-        }
+        const uint32_t u = m.words[gi*32+(lane&31)];
+        const sycl::float4 *a4 = reinterpret_cast<const sycl::float4 *>(input + g*256 + (lane&31)*8);
+        const sycl::float4 v0 = a4[0], v1 = a4[1];
+        acc = sycl::fma(bf16_round_fast((float((u) & 15) + o) * s), v0.x(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 4) & 15) + o) * s), v0.y(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 8) & 15) + o) * s), v0.z(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 12) & 15) + o) * s), v0.w(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 16) & 15) + o) * s), v1.x(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 20) & 15) + o) * s), v1.y(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 24) & 15) + o) * s), v1.z(), acc);
+        acc = sycl::fma(bf16_round_fast((float((u >> 28) & 15) + o) * s), v1.w(), acc);
       }
       float sum = sycl::reduce_over_group(it.get_group(),acc,sycl::plus<float>());
       if (!lane) out[row] = sum;
@@ -194,42 +287,47 @@ struct Device final : SyclModel {
     });
   }
 
-  // Q/K normalization, half-split local RoPE and ring/global KV append.
+  // Q/K normalization, half-split local RoPE and ring/global FP16 KV append.
   void prepare(const Layer &l, int start, int rows=1) {
     int d=c.head_dim, H=c.heads, K=c.kv_heads, capacity=l.capacity;
-    float *base=proj, *kbuf=l.k, *vbuf=l.v, *freq=inv_freq;
+    float *base=proj, *freq=inv_freq;
+    sycl::half *kbuf=l.k, *vbuf=l.v;
     float eps=c.rms_eps, qs=c.qk_scale;
     bool local=l.window!=0;
     q.parallel_for(sycl::nd_range<1>(rows*(H+K)*(d/2),d/2), [=](sycl::nd_item<1> it) {
       int t=it.get_local_id(0), row=it.get_group(0)/(H+K), b=it.get_group(0)%(H+K);
       int pos=start+row, slot=local ? pos%capacity : pos;
-      float *z=base+row*2*(H+K)*d,*keys=kbuf+size_t(slot)*K*d,*vals=vbuf+size_t(slot)*K*d;
+      float *z=base+row*2*(H+K)*d;
+      sycl::half *keys=kbuf+size_t(slot)*K*d,*vals=vbuf+size_t(slot)*K*d;
       float *p=z+b*d;
       float a=p[t], f=p[t+d/2];
       float sum=sycl::reduce_over_group(it.get_group(),a*a+f*f,sycl::plus<float>());
       float inv=sycl::rsqrt(sum/d+eps);
       a*=inv; f*=inv;
-      if (b<H) { a*=qs; f*=qs; }
-      else {
-        int k=(b-H)*d+t;
-        vals[k]=z[(H+K)*d+k];
-        vals[k+d/2]=z[(H+K)*d+k+d/2];
-        p=keys+(b-H)*d;
-      }
       float angle=local ? pos*freq[t] : 0.f;
       float co=local ? sycl::cos(angle) : 1.f, si=local ? sycl::sin(angle) : 0.f;
-      p[t]=a*co-f*si;
-      p[t+d/2]=f*co+a*si;
+      if (b<H) {
+        a*=qs; f*=qs;
+        p[t]=a*co-f*si;
+        p[t+d/2]=f*co+a*si;
+      } else {
+        int k=(b-H)*d+t;
+        vals[k]=sycl::half(z[(H+K)*d+k]);
+        vals[k+d/2]=sycl::half(z[(H+K)*d+k+d/2]);
+        keys[k]=sycl::half(a*co-f*si);
+        keys[k+d/2]=sycl::half(f*co+a*si);
+      }
     });
   }
 
   // Per-128-token online softmax partials. A subgroup scores one key at a time.
   // Merge with a second stable reduction and apply the learned gate.
-  void attention(const Layer &l, int pos) {
+  void attention(const Layer &l, int pos, int row=0) {
     const int d=c.head_dim,H=c.heads,K=c.kv_heads,window=l.window, capacity=l.capacity;
     const int n=window ? std::min(window,pos+1) : pos+1, chunks=(n+127)/128;
-    const float *keys=l.k,*vals=l.v,*query=proj,*gate=proj+(H+2*K)*d;
-    float *buf=partials,*out=attn;
+    const sycl::half *keys=l.k,*vals=l.v;
+    const float *query=proj+row*2*(H+K)*d,*gate=query+(H+2*K)*d;
+    float *buf=partials,*out=attn+row*H*d;
     const float scale=1.f/std::sqrt(float(d));
     q.submit([&](sycl::handler &handler) {
       sycl::local_accessor<float,1> scores(128,handler);
@@ -244,7 +342,7 @@ struct Device final : SyclModel {
           const int p=pos+1-n+start+j;
           const size_t k=(size_t(window ? p%capacity : p)*K+kvh)*d;
           float dot=0;
-          for(int i=lane; i<d; i+=16) dot+=query[h*d+i]*keys[k+i];
+          for(int i=lane; i<d; i+=16) dot+=query[h*d+i]*float(keys[k+i]);
           dot=sycl::reduce_over_group(sg,dot,sycl::plus<float>());
           if (!lane) scores[j]=dot*scale;
         }
@@ -260,7 +358,7 @@ struct Device final : SyclModel {
           for(int j=0; j<count; ++j) {
             const int p=pos+1-n+start+j;
             const size_t k=(size_t(window ? p%capacity : p)*K+kvh)*d;
-            acc+=scores[j]*vals[k+t];
+            acc+=scores[j]*float(vals[k+t]);
           }
           part[t]=acc;
         }
@@ -288,7 +386,8 @@ struct Device final : SyclModel {
     const int first=win ? std::max(0,pos+1-win) : 0;
     const int len=pos+rows-first, stride=((len+2047)/2048)*2048;
     const int stripe=std::max(1,pf->max_scores/(stride*H));
-    const float *keys=l.k,*vals=l.v,*z=proj;
+    const sycl::half *keys=l.k,*vals=l.v;
+    const float *z=proj;
     auto kb=pf->keys,vb=pf->values,qa=pf->a,pb=pf->probs;
     float *scores=pf->scores,*heads=pf->heads,*out=attn;
     const float scale=1.f/std::sqrt(float(d));
@@ -338,6 +437,14 @@ struct Device final : SyclModel {
   }
 
   std::vector<float> prefill(const int32_t *ids,int rows,int pos,bool logits) override {
+    return run(ids,rows,pos,logits,false);
+  }
+
+  std::vector<float> verify(const int32_t *ids,int rows,int pos) override {
+    return run(ids,rows,pos,true,true);
+  }
+
+  std::vector<float> run(const int32_t *ids,int rows,int pos,bool logits,bool verify_all) {
     int32_t token=ids[0];
     int32_t *device_ids=pf ? pf->ids : nullptr;
     if (rows>1) q.memcpy(device_ids,ids,rows*sizeof(int32_t));
@@ -352,38 +459,42 @@ struct Device final : SyclModel {
     const int m=c.intermediate;
     for (auto &l: layers) {
       norm(h,l.pre_a,x,c.rms_eps,false,rows);
-      linear(l.qkvg,x,proj,rows);
+      linear(l.qkvg,x,proj,rows,0,verify_all);
       prepare(l,pos,rows);
-      if (rows>1) batch_attention(l,pos,rows);
-      else attention(l,pos);
-      linear(l.out,attn,tmp,rows);
+      if (rows>1 && !verify_all) batch_attention(l,pos,rows);
+      else for (int r=0; r<rows; ++r) attention(l,pos+r,r);
+      linear(l.out,attn,tmp,rows,0,verify_all);
 #ifdef MUSE_ADAPTER_AVAILABLE
       adapter.apply(q,int(&l-layers.data()),false,attn,tmp,rows);
 #endif
       norm(tmp,l.post_a,h,c.post_norm_eps,true,rows);
       norm(h,l.pre_f,x,c.rms_eps,false,rows);
-      linear(l.gate_up,x,ff,rows);
+      linear(l.gate_up,x,ff,rows,0,verify_all);
       q.parallel_for(sycl::range<1>(m*rows), [=](sycl::id<1> id) {
         int i=(id[0]/m)*2*m+id[0]%m;
         act[i]=(act[i]/(1.f+sycl::exp(-act[i])))*act[i+m];
       });
-      linear(l.down,ff,tmp,rows,2*m);
+      linear(l.down,ff,tmp,rows,2*m,verify_all);
 #ifdef MUSE_ADAPTER_AVAILABLE
       adapter.apply(q,int(&l-layers.data()),true,ff,tmp,rows,2*m);
 #endif
       norm(tmp,l.post_f,h,c.post_norm_eps,true,rows);
+#ifdef MUSE_DRAFT_AVAILABLE
+      if (draft.enabled()) draft.capture(*this,int(&l-layers.data()),h,pos,rows);
+#endif
     }
     if (!logits) {
       // Bound outstanding command lists during long prefills.
       if (rows>1 || pos%8==7) q.wait_and_throw();
       return {};
     }
-    norm(h+(rows-1)*c.hidden,final_gain,x,c.rms_eps);
-    linear(head,x,output);
+    const int nout=verify_all ? rows : 1;
+    norm(h+(rows-nout)*c.hidden,final_gain,x,c.rms_eps,false,nout);
+    linear(head,x,output,nout);
     float mult=c.output_multiplier,cap=c.logit_softcap,*p=output;
-    q.parallel_for(sycl::range<1>(c.vocab),[=](sycl::id<1> i) { p[i]=cap*sycl::tanh(p[i]*mult/cap); });
-    std::vector<float> host(c.vocab);
-    q.memcpy(host.data(),output,c.vocab*sizeof(float)).wait_and_throw();
+    q.parallel_for(sycl::range<1>(nout*c.vocab),[=](sycl::id<1> i) { p[i]=cap*sycl::tanh(p[i]*mult/cap); });
+    std::vector<float> host(nout*c.vocab);
+    q.memcpy(host.data(),output,host.size()*sizeof(float)).wait_and_throw();
     return host;
   }
 };

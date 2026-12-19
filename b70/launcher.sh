@@ -5,9 +5,9 @@ dest=$(xdg-user-dir DESKTOP)/Glimmer-B70.desktop
 entry=$(cat <<EOF
 [Desktop Entry]
 Type=Application
-Name=Glimmer B70 (B-Line)
-Comment=Start local Muse Glimmer in a visible terminal on port 8099
-Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70" -e "$PWD/start.sh" native
+Name=Glimmer B70 (DFlash-2)
+Comment=Start local Muse Glimmer 1.5 30B (LoRA + DFlash-2) in a visible terminal on port 8099
+Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70" -e "$PWD/start.sh" D
 Terminal=false
 Icon=utilities-terminal
 Categories=Development;
