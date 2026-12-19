@@ -2,6 +2,10 @@
 // Changed in 2026 by nxtlvltech: new arch module for an unofficial B-Line port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/muse/model.hpp"
 
+#include <cstdlib>
+#ifdef XEN_MUSE_HAVE_SYCL
+#include "sycl_model.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -103,6 +107,9 @@ __attribute__((target("avx2,fma"))) float dot_bf16_row_avx2(const uint16_t *row,
 }  // namespace
 
 struct Model::Impl {
+#ifdef XEN_MUSE_HAVE_SYCL
+  std::unique_ptr<SyclModel> gpu;
+#endif
   Config cfg;
   ModelOptions opts;
   Weights w;
@@ -129,7 +136,7 @@ struct Model::Impl {
   void matvec(const Dense &M, const float *x, float *y);
   void rms_norm(const float *x, int n, float eps, const float *gain, float *out) const;
   void rope(float *vec, int heads) const;
-  std::vector<float> step(int32_t token);
+  std::vector<float> step(int32_t token, bool want_logits = true);
 };
 
 // y = M @ x over the checkpoint's F32 values. INT4: w = bf16((q + offset) * scale) per 256-wide group.
@@ -223,12 +230,19 @@ void Model::Impl::rope(float *vec, int heads) const {
   }
 }
 
-std::vector<float> Model::Impl::step(int32_t token) {
+std::vector<float> Model::Impl::step(int32_t token, bool want_logits) {
   const int D = cfg.hidden, H = cfg.heads, KVH = cfg.kv_heads, HD = cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
   const int q_dim = H * HD, kv_dim = KVH * HD;
   if (token < 0 || token >= V) fail("token id out of range: " + std::to_string(token));
   if (pos >= max_ctx) fail("context " + std::to_string(pos + 1) + " exceeds --max-context " + std::to_string(max_ctx));
 
+#ifdef XEN_MUSE_HAVE_SYCL
+  if (gpu) {
+    auto row = gpu->step(token, static_cast<int>(pos), want_logits);
+    ++pos;
+    return row;
+  }
+#endif
   // --- embeddings: lookup (trained BF16 values), then the weight-less RMSNorm ---
   w.embed.row_f32(token, h.data());
   rms_norm(h.data(), D, cfg.rms_eps, nullptr, normed.data());
@@ -340,6 +354,11 @@ std::vector<float> Model::Impl::step(int32_t token) {
     for (int i = 0; i < D; ++i) h[i] = resid[i] + normed[i];
   }
 
+  // Prefix positions only populate KV. No subsequent layer consumes the logit head.
+  if (!want_logits) {
+    ++pos;
+    return {};
+  }
   // --- final RMSNorm (plain weight), lm_head, output multiplier and tanh softcap ---
   rms_norm(h.data(), D, cfg.rms_eps, w.final_norm.data(), xr.data());
   matvec(w.head, xr.data(), logits.data());
@@ -363,7 +382,12 @@ Model Model::open(const std::string &model_dir, const ModelOptions &opts) {
   im->opts = opts;
   im->threads = opts.threads > 0 ? opts.threads : default_threads();
   if (im->threads < 1) im->threads = 1;
-  im->pool = std::make_unique<Pool>(im->threads);
+  const char *env = std::getenv("XEN_MUSE_SYCL");
+  const bool device = env && std::string(env) == "1";
+#ifndef XEN_MUSE_HAVE_SYCL
+  if (device) fail("SYCL requested in a host-only build");
+#endif
+  if (!device) im->pool = std::make_unique<Pool>(im->threads);
   const auto t0 = std::chrono::steady_clock::now();
   im->w = load_weights(model_dir, im->cfg);
   im->st.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -376,6 +400,15 @@ Model Model::open(const std::string &model_dir, const ModelOptions &opts) {
 
   const Config &c = im->cfg;
   im->max_ctx = opts.max_context > 0 ? opts.max_context : 8192;
+  if (im->max_ctx > std::numeric_limits<int>::max()) fail("max context too large");
+#ifdef XEN_MUSE_HAVE_SYCL
+  if (device) {
+    im->gpu = SyclModel::open(c, im->w, static_cast<int>(im->max_ctx), im->st.kv_bytes);
+    im->w = {};  // release staging copies after upload
+    im->st.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return Model(std::move(im));
+  }
+#endif
   if (im->max_ctx < c.sliding_window) im->max_ctx = std::max<int64_t>(im->max_ctx, 1);
   const int q_dim = c.heads * c.head_dim, kv_dim = c.kv_heads * c.head_dim;
   im->kv.resize(c.layers);
@@ -421,7 +454,7 @@ int64_t Model::position() const { return impl_->pos; }
 std::vector<float> Model::forward(const std::vector<int32_t> &tokens) {
   if (tokens.empty()) fail("forward() with no tokens");
   for (size_t i = 0; i < tokens.size(); ++i) {
-    std::vector<float> row = impl_->step(tokens[i]);
+    std::vector<float> row = impl_->step(tokens[i], i + 1 == tokens.size());
     if (i + 1 == tokens.size()) return row;
   }
   return {};
