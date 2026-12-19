@@ -98,6 +98,8 @@ int main(int argc, char **argv) {
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
+    ggml_backend_dev_t cpu_only[] = {nullptr};
+    if (ngl == 0) mp.devices = cpu_only;
     const auto t0 = std::chrono::steady_clock::now();
     llama_model *model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) throw std::runtime_error("llama_model_load_from_file failed");
@@ -105,6 +107,7 @@ int main(int argc, char **argv) {
     const int n_vocab = llama_vocab_n_tokens(vocab);
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = n_ctx;
+    if (ngl == 0) { cp.offload_kqv = false; cp.op_offload = false; }
     cp.n_batch = 512;
     cp.n_ubatch = 512;
     cp.n_threads = threads;

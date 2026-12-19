@@ -62,6 +62,14 @@ class Model {
   std::vector<float> forward(const std::vector<int32_t> &tokens);
   std::vector<std::vector<float>> forward_all(const std::vector<int32_t> &tokens);
 
+  // Draft proposals exclude the anchor. verify() consumes the anchor and up to
+  // 15 proposals, returning one target logit row per input. Only the immediately
+  // preceding verify() may be shortened, and its anchor must remain committed.
+  bool draft_enabled() const;
+  std::vector<int32_t> draft(int32_t anchor, int depth);
+  std::vector<std::vector<float>> verify(const std::vector<int32_t> &tokens);
+  void rollback(int rejected);
+
   static int32_t argmax(const std::vector<float> &logits);
 
   // Validate the checkpoint directory against this port (names, shapes, dtypes).

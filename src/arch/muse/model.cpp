@@ -126,6 +126,7 @@ struct Model::Impl {
   std::vector<LayerKV> kv;
   int64_t pos = 0;
   int64_t max_ctx = 0;
+  int rollback_limit = -1;
 
   // Scratch (sized in open()).
   std::vector<float> h, resid, normed, q, k, v, gate, attn, o, ffn_act, ffn_up, xr, logits;
@@ -448,10 +449,17 @@ const Config &Model::config() const { return impl_->cfg; }
 const ModelOptions &Model::options() const { return impl_->opts; }
 const ModelStats &Model::stats() const { return impl_->st; }
 
-void Model::reset() { impl_->pos = 0; }
+void Model::reset() {
+  impl_->rollback_limit = -1;
+  impl_->pos = 0;
+#ifdef XEN_MUSE_HAVE_SYCL
+  if (impl_->gpu) impl_->gpu->reset();
+#endif
+}
 int64_t Model::position() const { return impl_->pos; }
 
 std::vector<float> Model::forward(const std::vector<int32_t> &tokens) {
+  impl_->rollback_limit = -1;
   if (tokens.empty()) fail("forward() with no tokens");
 #ifdef XEN_MUSE_HAVE_SYCL
   if (impl_->gpu && impl_->gpu->prefill_size() > 1 && tokens.size() > 1) {
@@ -475,10 +483,63 @@ std::vector<float> Model::forward(const std::vector<int32_t> &tokens) {
 }
 
 std::vector<std::vector<float>> Model::forward_all(const std::vector<int32_t> &tokens) {
+  impl_->rollback_limit = -1;
   std::vector<std::vector<float>> rows;
   rows.reserve(tokens.size());
   for (int32_t t : tokens) rows.push_back(impl_->step(t));
   return rows;
+}
+
+bool Model::draft_enabled() const {
+#ifdef XEN_MUSE_HAVE_SYCL
+  return impl_->gpu && impl_->gpu->draft_enabled();
+#else
+  return false;
+#endif
+}
+
+std::vector<int32_t> Model::draft(int32_t anchor, int depth) {
+  if (!draft_enabled()) fail("DFlash-2 drafter is disabled");
+  if (anchor < 0 || anchor >= impl_->cfg.vocab || depth < 1 || depth > 15)
+    fail("expected a valid anchor and draft depth 1..15");
+  if (impl_->pos + depth + 1 > impl_->max_ctx) fail("draft exceeds --max-context");
+  impl_->rollback_limit = -1;
+#ifdef XEN_MUSE_HAVE_SYCL
+  return impl_->gpu->propose(anchor, static_cast<int>(impl_->pos), depth);
+#else
+  fail("DFlash-2 requires the SYCL build");
+#endif
+}
+
+std::vector<std::vector<float>> Model::verify(const std::vector<int32_t> &tokens) {
+#ifdef XEN_MUSE_HAVE_SYCL
+  if (!impl_->gpu || tokens.empty() || tokens.size() > 16 || int(tokens.size()) > impl_->gpu->prefill_size())
+    fail("verification needs 1..16 tokens within XEN_MUSE_PREFILL on GPU");
+  if (impl_->pos + int64_t(tokens.size()) > impl_->max_ctx) fail("verify exceeds --max-context");
+  for (int id : tokens) if (id < 0 || id >= impl_->cfg.vocab) fail("invalid verification token");
+  impl_->rollback_limit = -1;
+  const int n = static_cast<int>(tokens.size()), vocab = impl_->cfg.vocab;
+  auto all = impl_->gpu->verify(tokens.data(), n, static_cast<int>(impl_->pos));
+  if (all.size() != size_t(n) * vocab) fail("invalid verification output shape");
+  std::vector<std::vector<float>> result;
+  result.reserve(n);
+  for (int r = 0; r < n; ++r)
+    result.emplace_back(all.begin() + r*vocab, all.begin() + (r+1)*vocab);
+  impl_->pos += n;
+  impl_->rollback_limit = n - 1;
+  return result;
+#else
+  fail("verification requires the SYCL build");
+#endif
+}
+
+void Model::rollback(int rejected) {
+  if (rejected < 0 || rejected > impl_->rollback_limit)
+    fail("invalid rollback beyond current speculative block");
+  // Global rows beyond pos are masked. Local rings have batch-1 extra slots,
+  // so even a fully rejected suffix cannot overwrite the committed window.
+  impl_->pos -= rejected;
+  impl_->rollback_limit = -1;
 }
 
 int32_t Model::argmax(const std::vector<float> &logits) {

@@ -334,6 +334,8 @@ def run(args, kind, size, rep, task):
                             "predicted_ms",
                             "draft_n",
                             "draft_n_accepted",
+                            "draft_ms",
+                            "verify_ms",
                         }
                         and type(value) in (int, float)
                         and math.isfinite(value)

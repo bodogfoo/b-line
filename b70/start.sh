@@ -15,10 +15,12 @@ echo "$$ $(awk '{print $22}' /proc/$$/stat)" >"$run/$port.pid"
 ulimit -c 0
 echo "Starting $mode on loopback port $port, context $ctx"
 case "$mode" in
-native|adapted)
+native|adapted|spec|adapted-spec)
+  unset XEN_MUSE_DRAFT
+  if [[ $mode == *spec ]]; then export XEN_MUSE_DRAFT="$data/draft" DEPTH=${DEPTH:-7}; fi
   export XEN_MUSE_PREFILL=${XEN_MUSE_PREFILL:-512}
   unset MUSE_ADAPTER
-  if [[ $mode == adapted ]]; then export MUSE_ADAPTER="$data/weights/adapter.bin"; fi
+  if [[ $mode == adapted* ]]; then export MUSE_ADAPTER="$data/weights/adapter.bin"; fi
   source /opt/intel/oneapi/setvars.sh >/dev/null
   export XEN_MUSE_SYCL=1 ONEAPI_DEVICE_SELECTOR=level_zero:gpu
   exec python3 -u api.py ../build/glimmer-worker "$data/int4" "$ctx" "$port" ;;
@@ -30,5 +32,5 @@ A|B|C|D)
   if [[ $mode == B || $mode == D ]]; then extra+=(--lora "$data/weights/abliteration-lora.gguf"); fi
   if [[ $mode == C || $mode == D ]]; then extra+=(--spec-type draft-dflash2 -md "$data/weights/dflash-$model" -ngld 999 --spec-draft-n-max "${DEPTH:-7}"); fi
   exec "$b/llama-server" -m "$data/weights/$model" --host 127.0.0.1 --port "$port" --alias glimmer-b70 -ngl 999 --device SYCL0 -c "$ctx" -np 1 -fa on -b 2048 -ub 512 --metrics --jinja --no-warmup --cache-ram 1024 "${extra[@]}" ;;
-*) echo "Expected native, adapted, A, B, C or D"; exit 2;;
+*) echo "Expected native, adapted, spec, adapted-spec, A, B, C or D"; exit 2;;
 esac
