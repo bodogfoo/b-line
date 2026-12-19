@@ -30,8 +30,8 @@ A|B|C|D)
   model=Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf
   extra=()
   if [[ $mode == B || $mode == D ]]; then extra+=(--lora "$data/weights/abliteration-lora.gguf"); fi
-  if [[ $mode == C || $mode == D ]]; then extra+=(--spec-type draft-dflash2 -md "$data/weights/dflash-$model" -ngld 999 --spec-draft-n-max "${DEPTH:-7}"); fi
+  if [[ $mode == C || $mode == D ]]; then extra+=(--spec-type draft-dflash2 -md "$data/weights/dflash-$model" -ngld 999 --spec-draft-n-max "${DEPTH:-15}"); fi
   if [[ -f "$data/weights/mmproj-Muse-Glimmer-1.5-30B-INT4-compat.gguf" ]]; then extra+=(--mmproj "$data/weights/mmproj-Muse-Glimmer-1.5-30B-INT4-compat.gguf"); fi
-  exec "$b/llama-server" -m "$data/weights/$model" --host 127.0.0.1 --port "$port" --alias glimmer-b70 -ngl 999 --device SYCL0 -c "$ctx" -np 1 -fa on -b 2048 -ub 512 --metrics --jinja --no-warmup --cache-ram 1024 "${extra[@]}" ;;
+  exec "$b/llama-server" -m "$data/weights/$model" --host 127.0.0.1 --port "$port" --alias glimmer-b70 -ngl 999 --device SYCL0 -c "$ctx" -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 --metrics --jinja --no-warmup --cache-ram 1024 "${extra[@]}" ;;
 *) echo "Expected native, adapted, spec, adapted-spec, A, B, C or D"; exit 2;;
 esac
