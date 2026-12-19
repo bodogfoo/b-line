@@ -1,0 +1,21 @@
+model:
+  provider: custom
+  default: glimmer-b70
+  base_url: http://127.0.0.1:8099/v1
+  api_mode: chat_completions
+  context_length: 65536
+agent:
+  max_turns: 5
+compression:
+  enabled: true
+  threshold: 0.75
+auxiliary:
+  free_only: true
+  compression:
+    provider: custom
+    model: glimmer-b70
+    base_url: http://127.0.0.1:8099/v1
+    timeout: 300
+tools:
+  tool_search:
+    enabled: "off"

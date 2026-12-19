@@ -1,0 +1,5 @@
+# Isolated Hermes Agent check
+
+With the local OpenAI-compatible server running on port 8099, run `python3 smoke.py` from this directory. A zero exit requires a pending task written through Hermes, a separate empty-argument read of the same task, two correct results and the exact final answer. The resulting JSON includes elapsed wall time with agent startup. It is not a decode speed measurement.
+
+The helper uses the installed Hermes AIAgent from a single managed Python environment or the legacy checkout virtual environment. It sets temporary HOME, HERMES_HOME and working directory, uses a dummy local key, omits inherited API credentials, and only enables the in-memory todo toolset. It bypasses the launcher's package synchronization and starts no gateway. No default model settings change. The config is for this disposable profile only. Compaction points at the same local model and starts at 75% of the configured context. This short check does not trigger compaction, exercise general tool discovery or validate long-term reliability.
