@@ -26,8 +26,21 @@ int main(int argc, char **argv) {
     auto rows = m.forward_all(ids);
     m.reset();
     auto last = m.forward(ids);
-    if (last != rows.back() || m.position() != int64_t(ids.size()))
-      throw std::runtime_error("reset/prefill differs from incremental decode");
+    const char *batch = std::getenv("XEN_MUSE_PREFILL");
+    if (gpu && batch && std::atoi(batch)>1) {
+      double mean=0, mx=0;
+      for (size_t i=0;i<last.size();++i) {
+        double d=std::abs(double(last[i])-rows.back().at(i));
+        if (!std::isfinite(d)) throw std::runtime_error("nonfinite grouped logit");
+        mean+=d;
+        mx=std::max(mx,d);
+      }
+      std::printf("grouped vs incremental: mean abs %.9g, max abs %.9g, argmax %d / %d\n",
+                  mean/last.size(),mx,muse::Model::argmax(last),muse::Model::argmax(rows.back()));
+      if (mx > (tiny ? 0.01 : 0.25) || muse::Model::argmax(last)!=muse::Model::argmax(rows.back()))
+        throw std::runtime_error("grouped prefill outside tolerance");
+    } else if (last != rows.back()) throw std::runtime_error("reset/prefill differs from incremental decode");
+    if (m.position() != int64_t(ids.size())) throw std::runtime_error("bad position");
     return rows;
   };
   auto cpu = run(false);

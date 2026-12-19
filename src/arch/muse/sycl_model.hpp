@@ -7,6 +7,8 @@ namespace xenithium::arch::muse {
 struct SyclModel {
   virtual ~SyclModel() = default;
   virtual std::vector<float> step(int32_t token, int pos, bool logits) = 0;
+  virtual int prefill_size() const = 0;
+  virtual std::vector<float> prefill(const int32_t *ids, int count, int start, bool logits) = 0;
   static std::unique_ptr<SyclModel> open(const Config &, const Weights &, int max_ctx, int64_t &kv_bytes);
 };
 }

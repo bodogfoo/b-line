@@ -453,6 +453,20 @@ int64_t Model::position() const { return impl_->pos; }
 
 std::vector<float> Model::forward(const std::vector<int32_t> &tokens) {
   if (tokens.empty()) fail("forward() with no tokens");
+#ifdef XEN_MUSE_HAVE_SYCL
+  if (impl_->gpu && impl_->gpu->prefill_size() > 1 && tokens.size() > 1) {
+    if (tokens.size() > size_t(impl_->max_ctx - impl_->pos)) fail("prompt exceeds --max-context");
+    for (int id : tokens) if (id < 0 || id >= impl_->cfg.vocab) fail("invalid prompt token");
+    const size_t batch = impl_->gpu->prefill_size();
+    std::vector<float> result;
+    for (size_t i = 0; i < tokens.size(); i += batch) {
+      const int n = static_cast<int>(std::min(batch, tokens.size() - i));
+      result = impl_->gpu->prefill(tokens.data() + i, n, static_cast<int>(impl_->pos), i + n == tokens.size());
+      impl_->pos += n;
+    }
+    return result;
+  }
+#endif
   for (size_t i = 0; i < tokens.size(); ++i) {
     std::vector<float> row = impl_->step(tokens[i], i + 1 == tokens.size());
     if (i + 1 == tokens.size()) return row;

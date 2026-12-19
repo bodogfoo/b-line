@@ -6,6 +6,7 @@ cd "$root"
 out="${1:-$root/build/xenithium-muse-sycl}"
 compiler="${ONEAPI_COMPILER_ROOT:-/opt/intel/oneapi/compiler/latest}"
 icpx="$compiler/bin/icpx"
+dnnl="${DNNLROOT:-/opt/intel/oneapi/dnnl/latest}"
 mkdir -p "$(dirname "$out")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -19,5 +20,5 @@ for i in "${!src[@]}"; do
 done
 for i in "${!src[@]}"; do test -f "$tmp/$i.o"; done
 "$icpx" "${flags[@]}" -fsycl -fp-model=precise src/arch/muse/sycl_model.cpp "$tmp"/*.o \
-  -Wl,-rpath,"$compiler/lib" -o "$out"
+  -I"$dnnl/include" -L"$dnnl/lib" -ldnnl -Wl,-rpath,"$compiler/lib:$dnnl/lib" -o "$out"
 echo "Built $out. Source /opt/intel/oneapi/setvars.sh and set XEN_MUSE_SYCL=1 to use the GPU."
