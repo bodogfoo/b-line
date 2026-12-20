@@ -6,7 +6,7 @@ entry=$(cat <<EOF
 [Desktop Entry]
 Type=Application
 Name=Glimmer B70 (Vision + DFlash-2)
-Comment=Start Muse Glimmer 1.5 30B (LoRA + Vision + DFlash-2 d15 + q8_0 KV) on port 8099
+Comment=Start Muse Glimmer 1.5 30B (Baked LoRA + Vision + DFlash-2 d15 + q8_0 KV) on port 8099
 Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70 (:8099)" -e "$PWD/start.sh" D
 Terminal=false
 Icon=utilities-terminal
