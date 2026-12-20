@@ -15,6 +15,24 @@ echo "$$ $(awk '{print $22}' /proc/$$/stat)" >"$run/$port.pid"
 ulimit -c 0
 echo "Starting $mode on loopback port $port, context $ctx"
 case "$mode" in
+v140)
+  v140_bin="$(realpath ../../b-line-v140/build/xenithium-server)"
+  v140_data="$data/bline-v140"
+  qat_dir="$v140_data/QAT-g256-abliterated"
+  [[ -f "$qat_dir/layer-000.bin" ]] || qat_dir="$v140_data/QAT-g256/qat"
+  source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
+  export XEN_MUSE_QAT_DIR="$qat_dir"
+  export XEN_MUSE_QAT_ONEDNN=1 XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1
+  export XEN_MUSE_LOC_SPLIT=1 XEN_MUSE_GRAPHS=1
+  exec "$v140_bin" \
+    --model "$v140_data/W4-g32" \
+    --served-model-name glimmer-b70 \
+    --host 127.0.0.1 --port "$port" \
+    --tp 1 --slots "${SLOTS:-4}" --context "${CTX:-131072}" --kv int4 \
+    --drafter-model "$v140_data/DBlaze-P7" \
+    --drafter-wide 15 --drafter-cut 0 --drafter-tree 7 --drafter-tree-wide 23 \
+    --draft-vocab 0 --drafter-int4 1 --copy-lookup 1 \
+    --vision 1 --vision-model "$v140_data/Vision-Q8" ;;
 native|adapted|spec|adapted-spec)
   unset XEN_MUSE_DRAFT
   if [[ $mode == *spec ]]; then export XEN_MUSE_DRAFT="$data/draft" DEPTH=${DEPTH:-7}; fi

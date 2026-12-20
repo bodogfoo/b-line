@@ -5,9 +5,9 @@ dest=$(xdg-user-dir DESKTOP)/Glimmer-B70.desktop
 entry=$(cat <<EOF
 [Desktop Entry]
 Type=Application
-Name=Glimmer B70 (Vision + DFlash-2)
-Comment=Start Muse Glimmer 1.5 30B (Baked LoRA + Vision + DFlash-2 d15 + q8_0 KV) on port 8099
-Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70 (:8099)" -e "$PWD/start.sh" D
+Name=Glimmer B70 (B-Line v1.4.0)
+Comment=Start Muse Glimmer 1.5 30B on B-Line v1.4.0-rc1 (Baked Abliteration + Vision + DBlaze + 4-bit KV) on :8099
+Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70 (:8099)" -e "$PWD/start.sh" v140
 Terminal=false
 Icon=utilities-terminal
 Categories=Development;
