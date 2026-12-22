@@ -15,6 +15,28 @@ echo "$$ $(awk '{print $22}' /proc/$$/stat)" >"$run/$port.pid"
 ulimit -c 0
 echo "Starting $mode on loopback port $port, context $ctx"
 case "$mode" in
+v150)
+  v150_bin="$(realpath ../../b-line-v150/build/bline-server)"
+  v140_data="$data/bline-v140"
+  v150_data="$data/bline-v150"
+  qat_dir="$v140_data/QAT-g256-abliterated"
+  [[ -f "$qat_dir/layer-000.bin" ]] || qat_dir="$v140_data/QAT-g256/qat"
+  source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
+  export XEN_MUSE_QAT_DIR="$qat_dir"
+  export XEN_MUSE_QAT_ONEDNN=1 XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1
+  export XEN_MUSE_LOC_SPLIT=1 XEN_MUSE_GRAPHS=1
+  export XEN_DS41_ENGRAM_CACHE_PREFAULT=1
+  exec "$v150_bin" \
+    --model "$v140_data/W4-g32" \
+    --served-model-name glimmer-b70 \
+    --host 127.0.0.1 --port "$port" \
+    --tp 1 --slots "${SLOTS:-4}" --context "${CTX:-131072}" --kv int4 \
+    --drafter 1 --drafter-model "$v150_data/DBlaze-P8" \
+    --drafter-wide 15 --drafter-cut 0 --drafter-tree 7 --drafter-tree-wide 15 \
+    --draft-vocab 0 --drafter-int4 1 --copy-lookup 1 \
+    --vision 1 --vision-model "$v140_data/Vision-Q8" \
+    --engram-graft "$v150_data/Engram-L1-Graft-V3/muse_engram_l1_graft_v3.safetensors" \
+    --engram-tables "$v150_data/ds41-engram-l1" ;;
 v140)
   v140_bin="$(realpath ../../b-line-v140/build/xenithium-server)"
   v140_data="$data/bline-v140"
