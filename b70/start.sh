@@ -30,10 +30,10 @@ v150)
     --model "$v140_data/W4-g32" \
     --served-model-name glimmer-b70 \
     --host 127.0.0.1 --port "$port" \
-    --tp 1 --slots "${SLOTS:-4}" --context "${CTX:-131072}" --kv int4 \
+    --tp 1 --slots "${SLOTS:-2}" --context "${CTX:-131072}" --kv int4 \
     --drafter 1 --drafter-model "$v150_data/DBlaze-P8" \
     --drafter-wide 15 --drafter-cut 0 --drafter-tree 7 --drafter-tree-wide 15 \
-    --draft-vocab 0 --drafter-int4 1 --copy-lookup 1 \
+    --draft-vocab 0 --drafter-int4 1 --copy-lookup 0 \
     --vision 1 --vision-model "$v140_data/Vision-Q8" \
     --engram-graft "$v150_data/Engram-L1-Graft-V3/muse_engram_l1_graft_v3.safetensors" \
     --engram-tables "$v150_data/ds41-engram-l1" ;;
