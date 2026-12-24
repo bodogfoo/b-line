@@ -5,8 +5,8 @@ dest=$(xdg-user-dir DESKTOP)/Glimmer-B70.desktop
 entry=$(cat <<EOF
 [Desktop Entry]
 Type=Application
-Name=Glimmer B70 (B-Line v1.5.0 + Engram)
-Comment=Start Muse Glimmer 1.5 30B on B-Line v1.5.0-rc1 (Abliterated + DeepSeek Engram L1 + Vision + DBlaze-P8 + 4-bit KV) on :8099
+Name=Glimmer B70 (B-Line v1.5.1 + Engram)
+Comment=Start Muse Glimmer 1.5 30B on B-Line v1.5.1 (Abliterated + DeepSeek Engram L1 + Copy Lookup + 4 Slots + Vision + DBlaze-P8) on :8099
 Exec=/usr/bin/konsole --hold -p tabtitle="Glimmer B70 (:8099)" -e "$PWD/start.sh" v150
 Terminal=false
 Icon=utilities-terminal
